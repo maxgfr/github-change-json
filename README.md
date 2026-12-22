@@ -1,6 +1,6 @@
 # github-change-json
 
-[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://img.shields.io/badge/tests-200%20passing-brightgreen)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
+[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://img.shields.io/badge/tests-206%20passing-brightgreen)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
 
 A [GitHub Action](https://github.com/features/actions) to modify values in JSON and JSONC files during workflows. Supports nested keys, typed values, deep merge, array indices, schema validation, and more.
 
@@ -285,7 +285,7 @@ The action detects and preserves the original file's:
 - Runs **before** writing -- the file is never left in an invalid state
 - Works in `dry-run` mode too (validates the would-be result)
 - Supports local file paths and `http://` / `https://` URLs (30s fetch timeout)
-- Uses [Ajv](https://ajv.js.org/) with automatic draft detection: draft-07 by default, draft-06, 2019-09 and 2020-12 when the schema's `$schema` declares them (draft-04 is not supported)
+- Uses [Ajv](https://ajv.js.org/) with automatic draft detection: draft-07 by default, draft-04, draft-06, 2019-09 and 2020-12 when the schema's `$schema` declares them. Older drafts, and an external `$ref` to a schema of another draft (except draft-06 and draft-07 together), fail with an error
 - `$ref` to external URLs within the schema are fetched too (same timeout)
 
 ### Commit Behavior

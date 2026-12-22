@@ -10,6 +10,7 @@ import {
 import Ajv, {type AnySchemaObject, type ValidateFunction} from 'ajv'
 import Ajv2019 from 'ajv/dist/2019'
 import Ajv2020 from 'ajv/dist/2020'
+import Ajv04 from 'ajv-draft-04'
 import draft6MetaSchema from 'ajv/dist/refs/json-schema-draft-06.json'
 import fs from 'fs/promises'
 import path from 'path'
@@ -193,6 +194,25 @@ async function fetchSchema(url: string): Promise<AnySchemaObject> {
   }
 }
 
+const OLD_DRAFT = /^https?:\/\/json-schema\.org\/draft-0[0-4]\//
+
+/**
+ * Loads the schemas that Ajv does not know, each of them once. A meta-schema
+ * describes itself: Ajv would ask for one it cannot use again and again, forever.
+ */
+function schemaLoader(): (url: string) => Promise<AnySchemaObject> {
+  const loaded = new Set<string>()
+  return async url => {
+    if (OLD_DRAFT.test(url) || loaded.has(url)) {
+      throw new Error(
+        `${url} is not supported, or cannot be combined with the draft of the main schema`
+      )
+    }
+    loaded.add(url)
+    return fetchSchema(url)
+  }
+}
+
 /**
  * Validates JSON content against a JSON Schema.
  * @param content - The JSON/JSONC content string to validate
@@ -224,14 +244,24 @@ export async function validateJsonSchema(
 
   const declaredDraft = (schema as {$schema?: unknown}).$schema
   const draft = typeof declaredDraft === 'string' ? declaredDraft : ''
+  // The identifiers of these drafts use http: with https, Ajv does not know them.
+  if (/^https:\/\/json-schema\.org\/draft-0\d\//.test(draft)) {
+    schema = {...schema, $schema: draft.replace('https:', 'http:')}
+  }
   // User-provided schemas must validate per the JSON Schema spec, not per
   // Ajv's opinionated strict mode (which rejects e.g. unbound prefixItems).
-  const ajvOptions = {allErrors: true, strict: false, loadSchema: fetchSchema}
+  const ajvOptions = {
+    allErrors: true,
+    strict: false,
+    loadSchema: schemaLoader()
+  }
   const ajv = draft.includes('2020-12')
     ? new Ajv2020(ajvOptions)
     : draft.includes('2019-09')
       ? new Ajv2019(ajvOptions)
-      : new Ajv(ajvOptions).addMetaSchema(draft6MetaSchema)
+      : draft.includes('draft-04')
+        ? new Ajv04(ajvOptions)
+        : new Ajv(ajvOptions).addMetaSchema(draft6MetaSchema)
   let validate: ValidateFunction
   try {
     validate = await ajv.compileAsync(schema)

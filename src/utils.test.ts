@@ -365,6 +365,83 @@ describe('validateJsonSchema', () => {
         validateJsonSchema(JSON.stringify({name: 'test'}), schemaPath)
       ).resolves.not.toThrow()
     })
+
+    it.each([
+      'http://json-schema.org/draft-04/schema#',
+      'https://json-schema.org/draft-04/schema'
+    ])('should apply the draft-04 meaning to %s', async $schema => {
+      const schema = {
+        $schema,
+        id: 'http://example.test/package.json',
+        type: 'object',
+        properties: {
+          size: {type: 'number', minimum: 1, exclusiveMinimum: true}
+        }
+      }
+      const schemaPath = path.join(tempDir, 'draft-04.schema.json')
+      await fs.writeFile(schemaPath, JSON.stringify(schema), 'utf8')
+
+      await expect(
+        validateJsonSchema('{"size": 2}', schemaPath)
+      ).resolves.not.toThrow()
+      await expect(
+        validateJsonSchema('{"size": 1}', schemaPath)
+      ).rejects.toThrow('/size: must be > 1')
+    })
+
+    it.each(['draft-06', 'draft-07'])(
+      'should accept the https form of %s without a download',
+      async name => {
+        const $schema = `https://json-schema.org/${name}/schema`
+        const schemaPath = path.join(tempDir, 'https.schema.json')
+        await fs.writeFile(
+          schemaPath,
+          JSON.stringify({$schema, required: ['a']}),
+          'utf8'
+        )
+        const fetchMock = jest.spyOn(global, 'fetch')
+
+        try {
+          await expect(
+            validateJsonSchema('{"a": 1}', schemaPath)
+          ).resolves.not.toThrow()
+          await expect(validateJsonSchema('{}', schemaPath)).rejects.toThrow(
+            'Schema validation failed'
+          )
+          expect(fetchMock).not.toHaveBeenCalled()
+        } finally {
+          fetchMock.mockRestore()
+        }
+      }
+    )
+
+    it('should refuse a draft older than draft-04', async () => {
+      const $schema = 'http://json-schema.org/draft-03/schema#'
+      const schemaPath = path.join(tempDir, 'unknown.schema.json')
+      await fs.writeFile(schemaPath, JSON.stringify({$schema}), 'utf8')
+
+      await expect(validateJsonSchema('{}', schemaPath)).rejects.toThrow(
+        'is not supported'
+      )
+    })
+
+    it('should stop on a meta-schema that describes itself', async () => {
+      const $schema = 'http://example.test/meta.json'
+      const schemaPath = path.join(tempDir, 'custom.schema.json')
+      await fs.writeFile(schemaPath, JSON.stringify({$schema}), 'utf8')
+      const fetchMock = jest
+        .spyOn(global, 'fetch')
+        .mockImplementation(async () => Response.json({$schema, $id: $schema}))
+
+      try {
+        await expect(validateJsonSchema('{}', schemaPath)).rejects.toThrow(
+          'is not supported'
+        )
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+      } finally {
+        fetchMock.mockRestore()
+      }
+    })
   })
 })
 
