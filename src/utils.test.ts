@@ -47,6 +47,43 @@ describe('parseValue', () => {
     )
   })
 
+  it.each([
+    '9007199254740993',
+    '-9007199254740993',
+    '0.1234567890123456789',
+    '1e400',
+    '1e-400',
+    '0x20000000000001'
+  ])('should reject %s, which would be stored as another number', value => {
+    expect(() => parseValue(value, 'number')).toThrow(
+      /cannot be stored|Invalid number/
+    )
+    if (!value.startsWith('0x')) {
+      expect(() => parseValue(`{"a": [${value}]}`, 'json')).toThrow(
+        'cannot be stored'
+      )
+    }
+  })
+
+  it.each([
+    ['9007199254740991', 9007199254740991],
+    ['9007199254740992', 9007199254740992],
+    ['0.1', 0.1],
+    ['1.50', 1.5],
+    ['1e21', 1e21],
+    ['120E-1', 12],
+    ['-0', -0],
+    ['0.000', 0],
+    ['+5', 5],
+    ['.5', 0.5],
+    ['5.', 5],
+    ['0x10', 16],
+    [' 7 ', 7],
+    ['5e-324', 5e-324]
+  ])('should still accept the number %s', (value, expected) => {
+    expect(parseValue(value, 'number')).toBe(expected)
+  })
+
   it('should parse boolean type', () => {
     expect(parseValue('true', 'boolean')).toBe(true)
     expect(parseValue('false', 'boolean')).toBe(false)

@@ -1,8 +1,12 @@
 import * as core from '@actions/core'
 import {
   parse,
+  parseTree,
+  findNodeAtLocation,
+  createScanner,
   modify,
   applyEdits,
+  SyntaxKind,
   ParseErrorCode,
   type FormattingOptions,
   type ParseError
@@ -14,6 +18,7 @@ import Ajv04 from 'ajv-draft-04'
 import draft6MetaSchema from 'ajv/dist/refs/json-schema-draft-06.json'
 import fs from 'fs/promises'
 import path from 'path'
+import {isDeepStrictEqual} from 'util'
 
 export interface ModifyProperty {
   key: string
@@ -44,6 +49,45 @@ const VALID_TYPES = ['string', 'number', 'boolean', 'json'] as const
 
 const SCHEMA_FETCH_TIMEOUT_MS = 30_000
 
+/** Writes a decimal number as its digits and the power of ten that follows. */
+function toDigits(decimal: string): string | undefined {
+  const match = /^[+-]?(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(decimal)
+  if (!match || match[1] + match[2] === '') return undefined
+  const [, integer, fraction, exponent = '0'] = match
+  const digits = (integer + fraction).replace(/^0+/, '')
+  const significant = digits.replace(/0+$/, '')
+  if (significant === '') return '0'
+  const zeros = digits.length - significant.length
+  return `${significant}e${Number(exponent) - fraction.length + zeros}`
+}
+
+/**
+ * Fails when a number cannot be stored as it is written: JavaScript would
+ * round it (9007199254740993), or turn it into Infinity (1e400) or zero.
+ */
+function checkExact(source: string, value: number): void {
+  const digits = toDigits(source.trim())
+  const isExact =
+    digits === undefined // 0x10, 0b1, 0o7
+      ? Number.isSafeInteger(value)
+      : digits === toDigits(String(value))
+  if (!isExact) {
+    throw new Error(`Number that cannot be stored exactly: ${source}`)
+  }
+}
+
+/** JSON.parse, but fails on a number that it would change. */
+function parseExactJson(text: string): unknown {
+  return JSON.parse(text, ((
+    _key: string,
+    value: unknown,
+    context: {source: string}
+  ) => {
+    if (typeof value === 'number') checkExact(context.source, value)
+    return value
+  }) as Parameters<typeof JSON.parse>[1])
+}
+
 /**
  * Parses a string value into the appropriate type.
  */
@@ -58,6 +102,7 @@ export function parseValue(value: string, type?: string): unknown {
       if (value.trim() === '') throw new Error(`Invalid number value: ${value}`)
       const num = Number(value)
       if (!isFinite(num)) throw new Error(`Invalid number value: ${value}`)
+      checkExact(value, num)
       return num
     }
     case 'boolean':
@@ -68,8 +113,9 @@ export function parseValue(value: string, type?: string): unknown {
       )
     case 'json':
       try {
-        return JSON.parse(value)
-      } catch {
+        return parseExactJson(value)
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e
         throw new Error(`Invalid JSON value: ${value}`)
       }
     case 'string':
@@ -171,6 +217,121 @@ function mergeIntoContent(
   )
 }
 
+/** Parses JSONC, and fails when it is malformed. */
+function parseContent(content: string, description: string): unknown {
+  const errors: ParseError[] = []
+  const parsed: unknown = parse(content, errors, {allowTrailingComma: true})
+  const criticalError = errors.find(
+    e => e.error !== ParseErrorCode.InvalidCommentToken
+  )
+  if (criticalError) {
+    throw new Error(
+      `Failed to parse ${description}. Parse error at offset ${criticalError.offset}`
+    )
+  }
+  return parsed
+}
+
+/**
+ * Removes the value at jsonPath. jsonc-parser handles the properties of an
+ * object, but breaks the document when it removes an array item, or the only
+ * property of an object with a trailing comma.
+ */
+function removeFromContent(
+  content: string,
+  jsonPath: (string | number)[],
+  formattingOptions: FormattingOptions
+): string {
+  const root = parseTree(content, undefined, {allowTrailingComma: true})
+  const last = jsonPath[jsonPath.length - 1]
+  const container = root && findNodeAtLocation(root, jsonPath.slice(0, -1))
+  const children = container?.children ?? []
+  const isArrayItem = container?.type === 'array' && typeof last === 'number'
+  const index = isArrayItem
+    ? last
+    : children.findIndex(property => property.children?.[0].value === last)
+  const node = children[index]
+
+  if (isArrayItem && !node) return content
+  if (
+    !container ||
+    !node ||
+    (!isArrayItem && (container.type !== 'object' || children.length > 1))
+  ) {
+    return applyEdits(
+      content,
+      modify(content, jsonPath, undefined, {formattingOptions})
+    )
+  }
+
+  let begin = node.offset
+  let end = node.offset + node.length
+  if (index < children.length - 1) {
+    end = children[index + 1].offset
+  } else if (index > 0) {
+    // The comma that follows, if any, becomes the one of the previous item
+    begin = children[index - 1].offset + children[index - 1].length
+  } else {
+    begin = container.offset + 1
+    const scanner = createScanner(content, true)
+    scanner.setPosition(end)
+    if (scanner.scan() === SyntaxKind.CommaToken) end = scanner.getPosition()
+    const close = container.offset + container.length - 1
+    if (content.slice(end, close).trim() === '') end = close
+  }
+  return content.slice(0, begin) + content.slice(end)
+}
+
+/**
+ * The document that a change must give: the value set at segments, or removed
+ * when it is undefined. An index past the end of an array appends to it.
+ */
+function changeValue(
+  current: unknown,
+  segments: (string | number)[],
+  value: unknown
+): unknown {
+  if (segments.length === 0) return value
+  const [segment, ...rest] = segments
+  if (Array.isArray(current) && typeof segment === 'number') {
+    const isRemoval = value === undefined && rest.length === 0
+    if (segment < current.length) {
+      return isRemoval
+        ? current.filter((_, i) => i !== segment)
+        : current.map((item, i) =>
+            i === segment ? changeValue(item, rest, value) : item
+          )
+    }
+    return value === undefined
+      ? current
+      : [...current, changeValue(undefined, rest, value)]
+  }
+  if (typeof segment === 'number') {
+    return value === undefined ? current : [changeValue(undefined, rest, value)]
+  }
+  const result: Record<string, unknown> = isPlainObject(current)
+    ? {...current}
+    : {}
+  const changed = changeValue(getNestedValue(result, [segment]), rest, value)
+  if (changed === undefined) delete result[segment]
+  else result[segment] = changed
+  return result
+}
+
+/**
+ * Checks that the edited text holds the expected document. It does not when a
+ * key appears twice in the file: only the last one counts for a JSON reader,
+ * and the edit is on the first one.
+ */
+function checkContent(content: string, expected: unknown, key: string): void {
+  const actual = parseContent(content, `the result of the change to '${key}'`)
+  if (!isDeepStrictEqual(actual, expected)) {
+    throw new Error(
+      `Failed to change '${key}': the file would not have the expected value. Check that no key appears twice in the same object`
+    )
+  }
+}
+
 async function fetchSchema(url: string): Promise<AnySchemaObject> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), SCHEMA_FETCH_TIMEOUT_MS)
@@ -181,7 +342,7 @@ async function fetchSchema(url: string): Promise<AnySchemaObject> {
         `Failed to fetch schema from ${url}: ${response.statusText}`
       )
     }
-    return (await response.json()) as AnySchemaObject
+    return withKnownDraft((await response.json()) as AnySchemaObject)
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') {
       throw new Error(
@@ -192,6 +353,18 @@ async function fetchSchema(url: string): Promise<AnySchemaObject> {
   } finally {
     clearTimeout(timeout)
   }
+}
+
+/**
+ * The identifiers of the drafts up to 7 use http: with https, Ajv does not know
+ * them, and would download the meta-schema.
+ */
+function withKnownDraft<T extends object>(schema: T): T {
+  const {$schema} = schema as {$schema?: unknown}
+  return typeof $schema === 'string' &&
+    /^https:\/\/json-schema\.org\/draft-0\d\//.test($schema)
+    ? {...schema, $schema: $schema.replace('https:', 'http:')}
+    : schema
 }
 
 const OLD_DRAFT = /^https?:\/\/json-schema\.org\/draft-0[0-4]\//
@@ -222,7 +395,7 @@ export async function validateJsonSchema(
   content: string,
   schemaSource: string
 ): Promise<void> {
-  const data = parse(content, undefined, {allowTrailingComma: true})
+  const data = parseContent(content, 'the content to validate')
 
   let schema: object
   if (/^https?:\/\//.test(schemaSource)) {
@@ -236,7 +409,7 @@ export async function validateJsonSchema(
     }
     const schemaContent = await fs.readFile(schemaPath, 'utf8')
     try {
-      schema = JSON.parse(schemaContent)
+      schema = withKnownDraft(JSON.parse(schemaContent) as object)
     } catch {
       throw new Error(`Invalid JSON in schema file: ${schemaPath}`)
     }
@@ -244,10 +417,6 @@ export async function validateJsonSchema(
 
   const declaredDraft = (schema as {$schema?: unknown}).$schema
   const draft = typeof declaredDraft === 'string' ? declaredDraft : ''
-  // The identifiers of these drafts use http: with https, Ajv does not know them.
-  if (/^https:\/\/json-schema\.org\/draft-0\d\//.test(draft)) {
-    schema = {...schema, $schema: draft.replace('https:', 'http:')}
-  }
   // User-provided schemas must validate per the JSON Schema spec, not per
   // Ajv's opinionated strict mode (which rejects e.g. unbound prefixItems).
   const ajvOptions = {
@@ -306,6 +475,50 @@ export function detectFormatting(content: string): FormattingOptions {
   }
 }
 
+function isInside(folder: string, file: string): boolean {
+  const relative = path.relative(folder, file)
+  return !/^\.\.($|[\\/])/.test(relative) && !path.isAbsolute(relative)
+}
+
+/** The file behind the links of a path, also when it does not exist yet. */
+async function followLinks(filePath: string): Promise<string> {
+  try {
+    return await fs.realpath(filePath)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
+  const folder = await followLinks(path.dirname(filePath))
+  try {
+    const link = await fs.readlink(path.join(folder, path.basename(filePath)))
+    return await followLinks(path.resolve(folder, link))
+  } catch (e) {
+    const {code} = e as NodeJS.ErrnoException
+    if (code !== 'ENOENT' && code !== 'EINVAL') throw e
+  }
+  return path.join(folder, path.basename(filePath))
+}
+
+/**
+ * Finds the file to change. The content of the workspace must not choose a file
+ * outside of it: a link that leads out is refused, and so is `../`. An absolute
+ * path is a choice of the workflow.
+ */
+async function resolveFile(fileName: string): Promise<string> {
+  const workspace = process.cwd()
+  const filePath = path.resolve(workspace, fileName)
+  if (!isInside(workspace, filePath)) {
+    if (path.isAbsolute(fileName)) return filePath
+    throw new Error(`Path outside of the workspace: ${fileName}`)
+  }
+  const target = await followLinks(filePath)
+  if (!isInside(await fs.realpath(workspace), target)) {
+    throw new Error(
+      `Path outside of the workspace, through a symbolic link: ${fileName}`
+    )
+  }
+  return target
+}
+
 /**
  * Modifies a JSON or JSONC file with the given properties.
  * Preserves comments, formatting, indentation, and trailing newlines.
@@ -315,7 +528,7 @@ export async function modifyJsonFile(
   properties: ModifyProperty[],
   options?: ModifyOptions
 ): Promise<ModifyFileResult> {
-  const filePath = path.resolve(process.cwd(), fileName)
+  const filePath = await resolveFile(fileName)
 
   let fileExists = true
   try {
@@ -338,17 +551,7 @@ export async function modifyJsonFile(
   const bom = rawContent.startsWith('\ufeff') ? '\ufeff' : ''
   const content = rawContent.slice(bom.length)
 
-  const errors: ParseError[] = []
-  const parsed = parse(content, errors, {allowTrailingComma: true})
-
-  const criticalErrors = errors.filter(
-    e => e.error !== ParseErrorCode.InvalidCommentToken
-  )
-  if (criticalErrors.length > 0) {
-    throw new Error(
-      `Failed to parse JSON file: ${filePath}. Parse error at offset ${criticalErrors[0].offset}`
-    )
-  }
+  let currentDoc = parseContent(content, `JSON file: ${filePath}`)
 
   if (properties.length === 0) {
     return {results: [], modified: false}
@@ -360,19 +563,16 @@ export async function modifyJsonFile(
 
   for (const prop of properties) {
     const jsonPath = keyToPath(prop.key)
-    const currentDoc: unknown =
-      modifiedContent === content
-        ? parsed
-        : parse(modifiedContent, undefined, {allowTrailingComma: true})
     const oldValue = getNestedValue(currentDoc, jsonPath)
 
     if (prop.delete) {
       core.info(`Deleting ${prop.key}`)
       try {
-        const edits = modify(modifiedContent, jsonPath, undefined, {
+        modifiedContent = removeFromContent(
+          modifiedContent,
+          jsonPath,
           formattingOptions
-        })
-        modifiedContent = applyEdits(modifiedContent, edits)
+        )
       } catch (e) {
         throw new Error(
           `Failed to delete '${prop.key}': ${e instanceof Error ? e.message : String(e)}`
@@ -385,8 +585,9 @@ export async function modifyJsonFile(
       }
       let mergeValue: unknown
       try {
-        mergeValue = JSON.parse(prop.value)
-      } catch {
+        mergeValue = parseExactJson(prop.value)
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e
         throw new Error(
           `Merge requires a valid JSON value for key: ${prop.key}`
         )
@@ -436,6 +637,15 @@ export async function modifyJsonFile(
       }
       results.push({key: prop.key, oldValue, newValue})
     }
+
+    const {newValue} = results[results.length - 1]
+    currentDoc = changeValue(
+      currentDoc,
+      jsonPath,
+      // As JSON stores it: -0 becomes 0
+      newValue === undefined ? undefined : JSON.parse(JSON.stringify(newValue))
+    )
+    checkContent(modifiedContent, currentDoc, prop.key)
   }
 
   const modified = !fileExists || content !== modifiedContent
@@ -450,7 +660,10 @@ export async function modifyJsonFile(
   if (options?.dryRun) {
     core.info(`[Dry run] Would update ${fileName}`)
     if (modified) {
-      core.info(`[Dry run] New content:\n${modifiedContent}`)
+      // Not the content: the file can hold values that are nobody's business
+      core.info(
+        `[Dry run] Changed keys: ${properties.map(({key}) => key).join(', ')}`
+      )
     } else {
       core.info(`[Dry run] No changes detected`)
     }
