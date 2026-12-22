@@ -40665,22 +40665,25 @@ function readFlag(change, name) {
     throw new Error(`Change for key '${change.key}': '${name}' must be a boolean`);
 }
 /**
- * Whether the event is a pull request whose branch lives in another
- * repository: its name means nothing in this one.
+ * Refuses to push when the branch of the pull request lives in another
+ * repository: its name means nothing in this one. Also refuses when the event
+ * file does not say where it lives.
  */
-function isForkPullRequest() {
-    var _a, _b;
-    if (!process.env.GITHUB_EVENT_PATH)
-        return false;
+function refuseForkPullRequest(branch) {
+    var _a, _b, _c;
     let head;
     try {
-        head = (_a = JSON.parse(fs_1.default.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
-            .pull_request) === null || _a === void 0 ? void 0 : _a.head;
+        head = (_b = (_a = JSON.parse(fs_1.default.readFileSync(process.env.GITHUB_EVENT_PATH || '', 'utf8'))) === null || _a === void 0 ? void 0 : _a.pull_request) === null || _b === void 0 ? void 0 : _b.head;
     }
-    catch (_c) {
-        return false;
+    catch (_d) {
+        // Same as an event that is not about a pull request
     }
-    return (head !== undefined && ((_b = head.repo) === null || _b === void 0 ? void 0 : _b.full_name) !== process.env.GITHUB_REPOSITORY);
+    if (!head) {
+        throw new Error(`Cannot push: the event file does not say whether '${branch}' is a branch of a fork`);
+    }
+    if (((_c = head.repo) === null || _c === void 0 ? void 0 : _c.full_name) !== process.env.GITHUB_REPOSITORY) {
+        throw new Error(`Cannot push: '${branch}' is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}`);
+    }
 }
 /**
  * Resolves the full ref to push to: the checked-out branch, otherwise the
@@ -40701,9 +40704,7 @@ function resolvePushRef() {
         if (currentBranch)
             return `refs/heads/${currentBranch}`;
         if (process.env.GITHUB_HEAD_REF) {
-            if (isForkPullRequest()) {
-                throw new Error(`Cannot push: '${process.env.GITHUB_HEAD_REF}' is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}`);
-            }
+            refuseForkPullRequest(process.env.GITHUB_HEAD_REF);
             return `refs/heads/${process.env.GITHUB_HEAD_REF}`;
         }
         if ((_a = process.env.GITHUB_REF) === null || _a === void 0 ? void 0 : _a.startsWith('refs/heads/')) {
@@ -40746,6 +40747,9 @@ function commitAndPush(filePath, properties, isSignoff) {
         if (staged === 0) {
             core.info('The file is identical to the last commit, skipping commit');
             return;
+        }
+        if (staged !== 1) {
+            throw new Error(`git diff failed with exit code ${staged}`);
         }
         // Before the commit: failing later would leave an unpushed commit behind
         const pushRef = yield resolvePushRef();
@@ -40791,6 +40795,9 @@ const run = () => __awaiter(void 0, void 0, void 0, function* () {
                 }
                 change.delete = readFlag(change, 'delete');
                 change.merge = readFlag(change, 'merge');
+                // Not used, and would be written in the commit message
+                if (change.delete)
+                    change.value = undefined;
                 if (change.delete && change.merge) {
                     throw new Error(`Change for key '${change.key}': 'delete' and 'merge' cannot both be true`);
                 }
@@ -40945,8 +40952,43 @@ const ajv_draft_04_1 = __importDefault(__nccwpck_require__(1584));
 const json_schema_draft_06_json_1 = __importDefault(__nccwpck_require__(1167));
 const promises_1 = __importDefault(__nccwpck_require__(1943));
 const path_1 = __importDefault(__nccwpck_require__(6928));
+const util_1 = __nccwpck_require__(9023);
 const VALID_TYPES = ['string', 'number', 'boolean', 'json'];
 const SCHEMA_FETCH_TIMEOUT_MS = 30000;
+/** Writes a decimal number as its digits and the power of ten that follows. */
+function toDigits(decimal) {
+    const match = /^[+-]?(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(decimal);
+    if (!match || match[1] + match[2] === '')
+        return undefined;
+    const [, integer, fraction, exponent = '0'] = match;
+    const digits = (integer + fraction).replace(/^0+/, '');
+    const significant = digits.replace(/0+$/, '');
+    if (significant === '')
+        return '0';
+    const zeros = digits.length - significant.length;
+    return `${significant}e${Number(exponent) - fraction.length + zeros}`;
+}
+/**
+ * Fails when a number cannot be stored as it is written: JavaScript would
+ * round it (9007199254740993), or turn it into Infinity (1e400) or zero.
+ */
+function checkExact(source, value) {
+    const digits = toDigits(source.trim());
+    const isExact = digits === undefined // 0x10, 0b1, 0o7
+        ? Number.isSafeInteger(value)
+        : digits === toDigits(String(value));
+    if (!isExact) {
+        throw new Error(`Number that cannot be stored exactly: ${source}`);
+    }
+}
+/** JSON.parse, but fails on a number that it would change. */
+function parseExactJson(text) {
+    return JSON.parse(text, ((_key, value, context) => {
+        if (typeof value === 'number')
+            checkExact(context.source, value);
+        return value;
+    }));
+}
 /**
  * Parses a string value into the appropriate type.
  */
@@ -40961,6 +41003,7 @@ function parseValue(value, type) {
             const num = Number(value);
             if (!isFinite(num))
                 throw new Error(`Invalid number value: ${value}`);
+            checkExact(value, num);
             return num;
         }
         case 'boolean':
@@ -40971,9 +41014,11 @@ function parseValue(value, type) {
             throw new Error(`Invalid boolean value: ${value}. Expected 'true' or 'false'`);
         case 'json':
             try {
-                return JSON.parse(value);
+                return parseExactJson(value);
             }
-            catch (_a) {
+            catch (e) {
+                if (!(e instanceof SyntaxError))
+                    throw e;
                 throw new Error(`Invalid JSON value: ${value}`);
             }
         case 'string':
@@ -41049,6 +41094,102 @@ function mergeIntoContent(content, jsonPath, target, source, formattingOptions) 
     }
     return (0, jsonc_parser_1.applyEdits)(content, (0, jsonc_parser_1.modify)(content, jsonPath, source, { formattingOptions }));
 }
+/** Parses JSONC, and fails when it is malformed. */
+function parseContent(content, description) {
+    const errors = [];
+    const parsed = (0, jsonc_parser_1.parse)(content, errors, { allowTrailingComma: true });
+    const criticalError = errors.find(e => e.error !== 10 /* ParseErrorCode.InvalidCommentToken */);
+    if (criticalError) {
+        throw new Error(`Failed to parse ${description}. Parse error at offset ${criticalError.offset}`);
+    }
+    return parsed;
+}
+/**
+ * Removes the value at jsonPath. jsonc-parser handles the properties of an
+ * object, but breaks the document when it removes an array item, or the only
+ * property of an object with a trailing comma.
+ */
+function removeFromContent(content, jsonPath, formattingOptions) {
+    var _a;
+    const root = (0, jsonc_parser_1.parseTree)(content, undefined, { allowTrailingComma: true });
+    const last = jsonPath[jsonPath.length - 1];
+    const container = root && (0, jsonc_parser_1.findNodeAtLocation)(root, jsonPath.slice(0, -1));
+    const children = (_a = container === null || container === void 0 ? void 0 : container.children) !== null && _a !== void 0 ? _a : [];
+    const isArrayItem = (container === null || container === void 0 ? void 0 : container.type) === 'array' && typeof last === 'number';
+    const index = isArrayItem
+        ? last
+        : children.findIndex(property => { var _a; return ((_a = property.children) === null || _a === void 0 ? void 0 : _a[0].value) === last; });
+    const node = children[index];
+    if (isArrayItem && !node)
+        return content;
+    if (!container ||
+        !node ||
+        (!isArrayItem && (container.type !== 'object' || children.length > 1))) {
+        return (0, jsonc_parser_1.applyEdits)(content, (0, jsonc_parser_1.modify)(content, jsonPath, undefined, { formattingOptions }));
+    }
+    let begin = node.offset;
+    let end = node.offset + node.length;
+    if (index < children.length - 1) {
+        end = children[index + 1].offset;
+    }
+    else if (index > 0) {
+        // The comma that follows, if any, becomes the one of the previous item
+        begin = children[index - 1].offset + children[index - 1].length;
+    }
+    else {
+        begin = container.offset + 1;
+        const scanner = (0, jsonc_parser_1.createScanner)(content, true);
+        scanner.setPosition(end);
+        if (scanner.scan() === 5 /* SyntaxKind.CommaToken */)
+            end = scanner.getPosition();
+        const close = container.offset + container.length - 1;
+        if (content.slice(end, close).trim() === '')
+            end = close;
+    }
+    return content.slice(0, begin) + content.slice(end);
+}
+/**
+ * The document that a change must give: the value set at segments, or removed
+ * when it is undefined. An index past the end of an array appends to it.
+ */
+function changeValue(current, segments, value) {
+    if (segments.length === 0)
+        return value;
+    const [segment, ...rest] = segments;
+    if (Array.isArray(current) && typeof segment === 'number') {
+        const isRemoval = value === undefined && rest.length === 0;
+        if (segment < current.length) {
+            return isRemoval
+                ? current.filter((_, i) => i !== segment)
+                : current.map((item, i) => i === segment ? changeValue(item, rest, value) : item);
+        }
+        return value === undefined
+            ? current
+            : [...current, changeValue(undefined, rest, value)];
+    }
+    if (typeof segment === 'number') {
+        return value === undefined ? current : [changeValue(undefined, rest, value)];
+    }
+    const result = isPlainObject(current)
+        ? Object.assign({}, current) : {};
+    const changed = changeValue(getNestedValue(result, [segment]), rest, value);
+    if (changed === undefined)
+        delete result[segment];
+    else
+        result[segment] = changed;
+    return result;
+}
+/**
+ * Checks that the edited text holds the expected document. It does not when a
+ * key appears twice in the file: only the last one counts for a JSON reader,
+ * and the edit is on the first one.
+ */
+function checkContent(content, expected, key) {
+    const actual = parseContent(content, `the result of the change to '${key}'`);
+    if (!(0, util_1.isDeepStrictEqual)(actual, expected)) {
+        throw new Error(`Failed to change '${key}': the file would not have the expected value. Check that no key appears twice in the same object`);
+    }
+}
 function fetchSchema(url) {
     return __awaiter(this, void 0, void 0, function* () {
         const controller = new AbortController();
@@ -41058,7 +41199,7 @@ function fetchSchema(url) {
             if (!response.ok) {
                 throw new Error(`Failed to fetch schema from ${url}: ${response.statusText}`);
             }
-            return (yield response.json());
+            return withKnownDraft((yield response.json()));
         }
         catch (e) {
             if (e instanceof DOMException && e.name === 'AbortError') {
@@ -41070,6 +41211,16 @@ function fetchSchema(url) {
             clearTimeout(timeout);
         }
     });
+}
+/**
+ * The identifiers of the drafts up to 7 use http: with https, Ajv does not know
+ * them, and would download the meta-schema.
+ */
+function withKnownDraft(schema) {
+    const { $schema } = schema;
+    return typeof $schema === 'string' &&
+        /^https:\/\/json-schema\.org\/draft-0\d\//.test($schema)
+        ? Object.assign(Object.assign({}, schema), { $schema: $schema.replace('https:', 'http:') }) : schema;
 }
 const OLD_DRAFT = /^https?:\/\/json-schema\.org\/draft-0[0-4]\//;
 /**
@@ -41093,7 +41244,7 @@ function schemaLoader() {
  */
 function validateJsonSchema(content, schemaSource) {
     return __awaiter(this, void 0, void 0, function* () {
-        const data = (0, jsonc_parser_1.parse)(content, undefined, { allowTrailingComma: true });
+        const data = parseContent(content, 'the content to validate');
         let schema;
         if (/^https?:\/\//.test(schemaSource)) {
             schema = yield fetchSchema(schemaSource);
@@ -41108,7 +41259,7 @@ function validateJsonSchema(content, schemaSource) {
             }
             const schemaContent = yield promises_1.default.readFile(schemaPath, 'utf8');
             try {
-                schema = JSON.parse(schemaContent);
+                schema = withKnownDraft(JSON.parse(schemaContent));
             }
             catch (_b) {
                 throw new Error(`Invalid JSON in schema file: ${schemaPath}`);
@@ -41116,10 +41267,6 @@ function validateJsonSchema(content, schemaSource) {
         }
         const declaredDraft = schema.$schema;
         const draft = typeof declaredDraft === 'string' ? declaredDraft : '';
-        // The identifiers of these drafts use http: with https, Ajv does not know them.
-        if (/^https:\/\/json-schema\.org\/draft-0\d\//.test(draft)) {
-            schema = Object.assign(Object.assign({}, schema), { $schema: draft.replace('https:', 'http:') });
-        }
         // User-provided schemas must validate per the JSON Schema spec, not per
         // Ajv's opinionated strict mode (which rejects e.g. unbound prefixItems).
         const ajvOptions = {
@@ -41174,13 +41321,61 @@ function detectFormatting(content) {
         eol: content.includes('\r\n') ? '\r\n' : '\n'
     };
 }
+function isInside(folder, file) {
+    const relative = path_1.default.relative(folder, file);
+    return !/^\.\.($|[\\/])/.test(relative) && !path_1.default.isAbsolute(relative);
+}
+/** The file behind the links of a path, also when it does not exist yet. */
+function followLinks(filePath) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            return yield promises_1.default.realpath(filePath);
+        }
+        catch (e) {
+            if (e.code !== 'ENOENT')
+                throw e;
+        }
+        const folder = yield followLinks(path_1.default.dirname(filePath));
+        try {
+            const link = yield promises_1.default.readlink(path_1.default.join(folder, path_1.default.basename(filePath)));
+            return yield followLinks(path_1.default.resolve(folder, link));
+        }
+        catch (e) {
+            const { code } = e;
+            if (code !== 'ENOENT' && code !== 'EINVAL')
+                throw e;
+        }
+        return path_1.default.join(folder, path_1.default.basename(filePath));
+    });
+}
+/**
+ * Finds the file to change. The content of the workspace must not choose a file
+ * outside of it: a link that leads out is refused, and so is `../`. An absolute
+ * path is a choice of the workflow.
+ */
+function resolveFile(fileName) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const workspace = process.cwd();
+        const filePath = path_1.default.resolve(workspace, fileName);
+        if (!isInside(workspace, filePath)) {
+            if (path_1.default.isAbsolute(fileName))
+                return filePath;
+            throw new Error(`Path outside of the workspace: ${fileName}`);
+        }
+        const target = yield followLinks(filePath);
+        if (!isInside(yield promises_1.default.realpath(workspace), target)) {
+            throw new Error(`Path outside of the workspace, through a symbolic link: ${fileName}`);
+        }
+        return target;
+    });
+}
 /**
  * Modifies a JSON or JSONC file with the given properties.
  * Preserves comments, formatting, indentation, and trailing newlines.
  */
 function modifyJsonFile(fileName, properties, options) {
     return __awaiter(this, void 0, void 0, function* () {
-        const filePath = path_1.default.resolve(process.cwd(), fileName);
+        const filePath = yield resolveFile(fileName);
         let fileExists = true;
         try {
             yield promises_1.default.access(filePath);
@@ -41203,12 +41398,7 @@ function modifyJsonFile(fileName, properties, options) {
         }
         const bom = rawContent.startsWith('\ufeff') ? '\ufeff' : '';
         const content = rawContent.slice(bom.length);
-        const errors = [];
-        const parsed = (0, jsonc_parser_1.parse)(content, errors, { allowTrailingComma: true });
-        const criticalErrors = errors.filter(e => e.error !== 10 /* ParseErrorCode.InvalidCommentToken */);
-        if (criticalErrors.length > 0) {
-            throw new Error(`Failed to parse JSON file: ${filePath}. Parse error at offset ${criticalErrors[0].offset}`);
-        }
+        let currentDoc = parseContent(content, `JSON file: ${filePath}`);
         if (properties.length === 0) {
             return { results: [], modified: false };
         }
@@ -41217,17 +41407,11 @@ function modifyJsonFile(fileName, properties, options) {
         let modifiedContent = content;
         for (const prop of properties) {
             const jsonPath = keyToPath(prop.key);
-            const currentDoc = modifiedContent === content
-                ? parsed
-                : (0, jsonc_parser_1.parse)(modifiedContent, undefined, { allowTrailingComma: true });
             const oldValue = getNestedValue(currentDoc, jsonPath);
             if (prop.delete) {
                 core.info(`Deleting ${prop.key}`);
                 try {
-                    const edits = (0, jsonc_parser_1.modify)(modifiedContent, jsonPath, undefined, {
-                        formattingOptions
-                    });
-                    modifiedContent = (0, jsonc_parser_1.applyEdits)(modifiedContent, edits);
+                    modifiedContent = removeFromContent(modifiedContent, jsonPath, formattingOptions);
                 }
                 catch (e) {
                     throw new Error(`Failed to delete '${prop.key}': ${e instanceof Error ? e.message : String(e)}`);
@@ -41240,9 +41424,11 @@ function modifyJsonFile(fileName, properties, options) {
                 }
                 let mergeValue;
                 try {
-                    mergeValue = JSON.parse(prop.value);
+                    mergeValue = parseExactJson(prop.value);
                 }
-                catch (_b) {
+                catch (e) {
+                    if (!(e instanceof SyntaxError))
+                        throw e;
                     throw new Error(`Merge requires a valid JSON value for key: ${prop.key}`);
                 }
                 if (typeof mergeValue !== 'object' ||
@@ -41277,6 +41463,11 @@ function modifyJsonFile(fileName, properties, options) {
                 }
                 results.push({ key: prop.key, oldValue, newValue });
             }
+            const { newValue } = results[results.length - 1];
+            currentDoc = changeValue(currentDoc, jsonPath, 
+            // As JSON stores it: -0 becomes 0
+            newValue === undefined ? undefined : JSON.parse(JSON.stringify(newValue)));
+            checkContent(modifiedContent, currentDoc, prop.key);
         }
         const modified = !fileExists || content !== modifiedContent;
         // Schema validation (before writing)
@@ -41288,7 +41479,8 @@ function modifyJsonFile(fileName, properties, options) {
         if (options === null || options === void 0 ? void 0 : options.dryRun) {
             core.info(`[Dry run] Would update ${fileName}`);
             if (modified) {
-                core.info(`[Dry run] New content:\n${modifiedContent}`);
+                // Not the content: the file can hold values that are nobody's business
+                core.info(`[Dry run] Changed keys: ${properties.map(({ key }) => key).join(', ')}`);
             }
             else {
                 core.info(`[Dry run] No changes detected`);

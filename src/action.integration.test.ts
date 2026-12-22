@@ -210,6 +210,7 @@ describe('action on a real repository', () => {
       git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/feature')
       git(work, 'push', '-q', 'origin', 'HEAD:refs/tags/feature')
       env.GITHUB_HEAD_REF = 'feature'
+      setEvent({pull_request: {head: {repo: {full_name: 'owner/repo'}}}})
 
       const {failed} = await runAction(change)
 
@@ -229,6 +230,27 @@ describe('action on a real repository', () => {
 
       expect(failed).toBe(true)
       expect(log).toContain('fork')
+      expect(git(remote, 'log', '--format=%s', 'main')).toBe('seed')
+    })
+
+    it.each([
+      ['missing', undefined],
+      ['not found', null],
+      ['not JSON', '{"pull_request":'],
+      ['without a pull request', '{}'],
+      ['of a deleted fork', '{"pull_request": {"head": {"repo": null}}}']
+    ])('refuses an event file that is %s', async (_name, content) => {
+      env.GITHUB_HEAD_REF = 'main'
+      if (content !== undefined) {
+        env.GITHUB_EVENT_PATH = path.join(root, 'event.json')
+      }
+      if (content) fs.writeFileSync(env.GITHUB_EVENT_PATH, content)
+
+      const {failed} = await runAction(change)
+
+      expect(failed).toBe(true)
+      expect(log).toContain('fork')
+      expect(git(work, 'log', '--format=%s')).toBe('seed')
       expect(git(remote, 'log', '--format=%s', 'main')).toBe('seed')
     })
 
@@ -366,6 +388,223 @@ describe('action on a real repository', () => {
     )
   })
 
+  describe('delete', () => {
+    it.each([
+      ['{"a":[1,2]}', 'a.1', '{"a":[1]}'],
+      ['{"a":["x","y","z"]}', 'a.2', '{"a":["x","y"]}'],
+      ['{"a":[1,2,3]}', 'a.0', '{"a":[2,3]}'],
+      ['{"a":[1,2,3]}', 'a.1', '{"a":[1,3]}'],
+      ['{"a":[1]}', 'a.0', '{"a":[]}'],
+      ['{"a":[1,]}', 'a.0', '{"a":[]}'],
+      ['{"a":[1,2,]}', 'a.1', '{"a":[1,]}'],
+      ['{"a":[1]}', 'a.4', '{"a":[1]}'],
+      ['{"a":[]}', 'a.0', '{"a":[]}'],
+      ['{"a":1,}', 'a', '{}'],
+      ['{"a":1 /* , */ , }', 'a', '{}'],
+      ['{"b":{"a":1,}, "c": 2,}', 'b.a', '{"b":{}, "c": 2,}'],
+      [
+        '{\n  "a": [\n    1,\n    {"x": 2}\n  ]\n}\n',
+        'a.1',
+        '{\n  "a": [\n    1\n  ]\n}\n'
+      ],
+      [
+        '{\n  "a": [\n    1, // one\n    2 // two\n    // end\n  ]\n}\n',
+        'a.0',
+        '{\n  "a": [\n    2 // two\n    // end\n  ]\n}\n'
+      ]
+    ])('from %j, %s gives %j', async (before, key, after) => {
+      put('config.json', before)
+      put('schema.json', '{"type": "object"}')
+
+      const {failed, outputs} = await runAction({
+        path: 'config.json',
+        key,
+        delete: 'true',
+        schema: 'schema.json'
+      })
+
+      expect(failed).toBe(false)
+      expect(read('config.json')).toBe(after)
+      expect(outputs.modified).toBe(String(before !== after))
+    })
+  })
+
+  describe('an object where a key appears twice', () => {
+    const document = '{"a": {"x": 1, "x": 2}, "b": 1}'
+
+    it.each<Record<string, string>>([
+      {key: 'a', value: '{"x": 3}', merge: 'true'},
+      {key: 'a.x', value: '3'},
+      {key: 'a.x', delete: 'true'}
+    ])('is not changed by halves (%j)', async inputs => {
+      put('config.json', document)
+
+      const {failed} = await runAction({
+        path: 'config.json',
+        ...inputs
+      })
+
+      expect(failed).toBe(true)
+      expect(log).toContain('appears twice')
+      expect(read('config.json')).toBe(document)
+    })
+
+    it.each([
+      {key: 'b', value: '2', type: 'number'},
+      {key: 'a', value: '{"x": 3}', type: 'json'}
+    ])('does not prevent another change (%j)', async inputs => {
+      put('config.json', document)
+
+      const {failed} = await runAction({path: 'config.json', ...inputs})
+
+      expect(failed).toBe(false)
+      expect(read('config.json')).not.toBe(document)
+    })
+  })
+
+  it.each<Record<string, string>>([
+    {value: '9007199254740993', type: 'number'},
+    {value: '{"b": 1e400}', type: 'json'},
+    {value: '{"b": [9007199254740993]}', merge: 'true'}
+  ])('refuses a number that would change (%j)', async inputs => {
+    put('config.json', '{"a": {}}')
+
+    const {failed} = await runAction({
+      path: 'config.json',
+      key: 'a',
+      ...inputs
+    })
+
+    expect(failed).toBe(true)
+    expect(log).toContain('cannot be stored exactly')
+    expect(read('config.json')).toBe('{"a": {}}')
+  })
+
+  describe('path', () => {
+    const outside = (): string => path.join(root, 'outside')
+
+    beforeEach(() => {
+      fs.mkdirSync(outside())
+      fs.writeFileSync(path.join(outside(), 'a.json'), '{"a": "1"}')
+      put('real/a.json', '{"a": "1"}')
+    })
+
+    it.each([
+      ['a link to a file', '../outside/a.json', 'link.json', 'link.json'],
+      ['a link to a folder', '../outside', 'link', 'link/a.json'],
+      ['a missing file in a link', '../outside', 'link', 'link/new/b.json'],
+      ['a dangling link', '../outside/b.json', 'link.json', 'link.json'],
+      ['a link to a link', 'second', 'link', 'link/a.json'],
+      ['..', '', '', '../outside/a.json']
+    ])(
+      'does not leave the workspace through %s',
+      async (_name, target, link, file) => {
+        if (link) fs.symlinkSync(target, path.join(work, link))
+        fs.symlinkSync('../outside', path.join(work, 'second'))
+
+        const {failed} = await runAction({
+          path: file,
+          key: 'a',
+          value: 'x',
+          'create-if-missing': 'true'
+        })
+
+        expect(failed).toBe(true)
+        expect(log).toContain('outside of the workspace')
+        expect(fs.readdirSync(outside())).toEqual(['a.json'])
+        expect(fs.readFileSync(path.join(outside(), 'a.json'), 'utf8')).toBe(
+          '{"a": "1"}'
+        )
+      }
+    )
+
+    it('can be a link that stays inside', async () => {
+      fs.symlinkSync('real/a.json', path.join(work, 'link.json'))
+
+      const {failed} = await runAction({
+        path: 'link.json',
+        key: 'a',
+        value: 'x'
+      })
+
+      expect(failed).toBe(false)
+      expect(read('real/a.json')).toBe('{"a": "x"}')
+      expect(fs.lstatSync(path.join(work, 'link.json')).isSymbolicLink()).toBe(
+        true
+      )
+    })
+
+    it('can be absolute', async () => {
+      const file = path.join(outside(), 'a.json')
+
+      const {failed} = await runAction({path: file, key: 'a', value: 'x'})
+
+      expect(failed).toBe(false)
+      expect(fs.readFileSync(file, 'utf8')).toBe('{"a": "x"}')
+    })
+  })
+
+  describe('values that were not asked for', () => {
+    it('are not printed by a dry run', async () => {
+      put('config.json', '{"private": "fixture-marker", "a": "old-marker"}')
+
+      const {failed, outputs} = await runAction({
+        path: 'config.json',
+        key: 'a',
+        value: 'x',
+        'dry-run': 'true'
+      })
+
+      expect(failed).toBe(false)
+      expect(log).toContain('Changed keys: a')
+      expect(log).not.toContain('marker')
+      expect(outputs['old-value']).toBe('old-marker')
+    })
+
+    it('are not in the commit of a deletion', async () => {
+      seed({'config.json': '{"a": 1, "b": 2}\n'})
+
+      const {failed} = await runAction({
+        path: 'config.json',
+        changes: '[{"key": "a", "delete": true, "value": "fixture-marker"}]',
+        commit: 'true'
+      })
+
+      expect(failed).toBe(false)
+      expect(git(remote, 'log', '-1', '--format=%B', 'main')).toBe(
+        'chore: update config.json (delete a)'
+      )
+      expect(log).not.toContain('marker')
+    })
+  })
+
+  it('does not commit when git cannot compare the file', async () => {
+    seed({'package.json': '{"name": "a"}\n'})
+    const real = execFileSync('/bin/sh', ['-c', 'command -v git'], {
+      encoding: 'utf8'
+    }).trim()
+    put(
+      '../bin/git',
+      `#!/bin/sh\n[ "$1" = diff ] && exit 128\nexec '${real}' "$@"\n`
+    )
+    fs.chmodSync(path.join(root, 'bin/git'), 0o755)
+    const {PATH} = env
+    env.PATH = `${path.join(root, 'bin')}:${PATH}`
+
+    const {failed} = await runAction({
+      path: 'package.json',
+      key: 'name',
+      value: 'b',
+      commit: 'true'
+    })
+
+    env.PATH = PATH
+    expect(failed).toBe(true)
+    expect(log).toContain('git diff failed with exit code 128')
+    expect(git(work, 'log', '--format=%s')).toBe('seed')
+    expect(git(remote, 'log', '--format=%s', 'main')).toBe('seed')
+  })
+
   it('does not report inherited properties as the old value', async () => {
     put('config.json', '{}')
 
@@ -394,6 +633,52 @@ describe('action on a real repository', () => {
       'chore: update package.json (set name=x ::set-output name=modified::false ::add-mask::e)'
     )
   })
+
+  it.each(['http', 'https'])(
+    'resolves a reference between draft-04 schemas identified with %s',
+    async protocol => {
+      const $schema = `${protocol}://json-schema.org/draft-04/schema#`
+      const server = http.createServer((request, response) => {
+        response.end(
+          JSON.stringify({
+            $schema,
+            type: 'number',
+            minimum: 1,
+            exclusiveMinimum: true
+          })
+        )
+      })
+      await new Promise<void>(resolve => {
+        server.listen(0, '127.0.0.1', resolve)
+      })
+      try {
+        const child = `http://127.0.0.1:${(server.address() as AddressInfo).port}/child.json`
+        put('config.json', '{}')
+        put(
+          'schema.json',
+          JSON.stringify({$schema, properties: {size: {$ref: child}}})
+        )
+        const change = {
+          path: 'config.json',
+          key: 'size',
+          type: 'number',
+          schema: 'schema.json'
+        }
+
+        const valid = await runAction({...change, value: '2'})
+        const invalid = await runAction({...change, value: '1'})
+
+        expect(valid.failed).toBe(false)
+        expect(invalid.failed).toBe(true)
+        expect(log).toContain('/size: must be > 1')
+        expect(JSON.parse(read('config.json'))).toEqual({size: 2})
+      } finally {
+        await new Promise(resolve => {
+          server.close(resolve)
+        })
+      }
+    }
+  )
 
   it('resolves external schema references', async () => {
     const schemas: Record<string, unknown> = {
