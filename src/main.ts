@@ -42,21 +42,29 @@ function readFlag(change: ModifyProperty, name: 'delete' | 'merge'): boolean {
 }
 
 /**
- * Whether the event is a pull request whose branch lives in another
- * repository: its name means nothing in this one.
+ * Refuses to push when the branch of the pull request lives in another
+ * repository: its name means nothing in this one. Also refuses when the event
+ * file does not say where it lives.
  */
-function isForkPullRequest(): boolean {
-  if (!process.env.GITHUB_EVENT_PATH) return false
+function refuseForkPullRequest(branch: string): void {
   let head: {repo?: {full_name?: string} | null} | undefined
   try {
-    head = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
-      .pull_request?.head
+    head = JSON.parse(
+      fs.readFileSync(process.env.GITHUB_EVENT_PATH || '', 'utf8')
+    )?.pull_request?.head
   } catch {
-    return false
+    // Same as an event that is not about a pull request
   }
-  return (
-    head !== undefined && head.repo?.full_name !== process.env.GITHUB_REPOSITORY
-  )
+  if (!head) {
+    throw new Error(
+      `Cannot push: the event file does not say whether '${branch}' is a branch of a fork`
+    )
+  }
+  if (head.repo?.full_name !== process.env.GITHUB_REPOSITORY) {
+    throw new Error(
+      `Cannot push: '${branch}' is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}`
+    )
+  }
 }
 
 /**
@@ -76,11 +84,7 @@ async function resolvePushRef(): Promise<string> {
   if (currentBranch) return `refs/heads/${currentBranch}`
 
   if (process.env.GITHUB_HEAD_REF) {
-    if (isForkPullRequest()) {
-      throw new Error(
-        `Cannot push: '${process.env.GITHUB_HEAD_REF}' is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}`
-      )
-    }
+    refuseForkPullRequest(process.env.GITHUB_HEAD_REF)
     return `refs/heads/${process.env.GITHUB_HEAD_REF}`
   }
   if (process.env.GITHUB_REF?.startsWith('refs/heads/')) {
@@ -133,6 +137,9 @@ async function commitAndPush(
     core.info('The file is identical to the last commit, skipping commit')
     return
   }
+  if (staged !== 1) {
+    throw new Error(`git diff failed with exit code ${staged}`)
+  }
   // Before the commit: failing later would leave an unpushed commit behind
   const pushRef = await resolvePushRef()
 
@@ -181,6 +188,8 @@ export const run = async (): Promise<void> => {
         }
         change.delete = readFlag(change, 'delete')
         change.merge = readFlag(change, 'merge')
+        // Not used, and would be written in the commit message
+        if (change.delete) change.value = undefined
         if (change.delete && change.merge) {
           throw new Error(
             `Change for key '${change.key}': 'delete' and 'merge' cannot both be true`

@@ -1,5 +1,8 @@
 import * as core from '@actions/core'
 import * as exec from '@actions/exec'
+import {mkdtempSync, rmSync, writeFileSync} from 'fs'
+import {tmpdir} from 'os'
+import {join} from 'path'
 import {run} from './main'
 
 jest.mock('@actions/core', () => ({
@@ -19,11 +22,13 @@ jest.mock('fs/promises', () => ({
   readFile: jest.fn(),
   writeFile: jest.fn(),
   access: jest.fn(),
-  mkdir: jest.fn()
+  mkdir: jest.fn(),
+  realpath: jest.fn(async (file: string) => file)
 }))
 
 // Mock jsonc-parser
 jest.mock('jsonc-parser', () => ({
+  ...jest.requireActual<object>('jsonc-parser'),
   parse: jest.fn((text: string) => JSON.parse(text)),
   modify: jest.fn(
     (
@@ -255,6 +260,13 @@ describe('main', () => {
     })
 
     it('should fall back to GITHUB_HEAD_REF when HEAD is detached', async () => {
+      const folder = mkdtempSync(join(tmpdir(), 'change-json-'))
+      process.env.GITHUB_EVENT_PATH = join(folder, 'event.json')
+      process.env.GITHUB_REPOSITORY = 'owner/repo'
+      writeFileSync(
+        process.env.GITHUB_EVENT_PATH,
+        '{"pull_request": {"head": {"repo": {"full_name": "owner/repo"}}}}'
+      )
       process.env.GITHUB_HEAD_REF = 'feature-branch'
       process.env.GITHUB_REF = 'refs/heads/main'
       mockExec.mockImplementation(async (_cmd, args, options) => {
@@ -273,6 +285,9 @@ describe('main', () => {
         await run()
       } finally {
         delete process.env.GITHUB_HEAD_REF
+        delete process.env.GITHUB_EVENT_PATH
+        delete process.env.GITHUB_REPOSITORY
+        rmSync(folder, {recursive: true, force: true})
       }
 
       expect(mockExec).toHaveBeenCalledWith('git', [
@@ -507,7 +522,9 @@ describe('main', () => {
       await run()
 
       expect(mockSetFailed).not.toHaveBeenCalled()
-      expect(fs.writeFile).toHaveBeenCalled()
+      const [, written] = (fs.writeFile as jest.Mock).mock.lastCall
+      expect(JSON.parse(written).port).toBe(3000)
+      expect(mockSetOutput).toHaveBeenCalledWith('new-value', '3000')
     })
   })
 
