@@ -1,5 +1,7 @@
 import * as core from '@actions/core'
 import * as exec from '@actions/exec'
+import {randomUUID} from 'crypto'
+import fs from 'fs'
 import {modifyJsonFile, type ModifyProperty} from './utils'
 
 function truncateValue(value: string, max: number): string {
@@ -11,6 +13,137 @@ function serializeOutput(value: unknown): string {
   if (value === undefined) return ''
   if (typeof value === 'object' && value !== null) return JSON.stringify(value)
   return String(value)
+}
+
+/**
+ * Runs fn with workflow commands disabled: values and git output are logged
+ * as is, and a line such as "::set-output ...::" must stay plain text.
+ */
+async function withoutWorkflowCommands<T>(fn: () => Promise<T>): Promise<T> {
+  const token = randomUUID()
+  core.info(`::stop-commands::${token}`)
+  try {
+    return await fn()
+  } finally {
+    core.info(`::${token}::`)
+  }
+}
+
+/**
+ * Reads a flag of a `changes` item. The strings "true" and "false" are
+ * accepted as well: "false" must not count as set.
+ */
+function readFlag(change: ModifyProperty, name: 'delete' | 'merge'): boolean {
+  const flag: unknown = change[name]
+  if (flag === undefined || flag === null) return false
+  if (typeof flag === 'boolean') return flag
+  if (flag === 'true' || flag === 'false') return flag === 'true'
+  throw new Error(`Change for key '${change.key}': '${name}' must be a boolean`)
+}
+
+/**
+ * Whether the event is a pull request whose branch lives in another
+ * repository: its name means nothing in this one.
+ */
+function isForkPullRequest(): boolean {
+  if (!process.env.GITHUB_EVENT_PATH) return false
+  let head: {repo?: {full_name?: string} | null} | undefined
+  try {
+    head = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
+      .pull_request?.head
+  } catch {
+    return false
+  }
+  return (
+    head !== undefined && head.repo?.full_name !== process.env.GITHUB_REPOSITORY
+  )
+}
+
+/**
+ * Resolves the full ref to push to: the checked-out branch, otherwise the
+ * pull request branch, otherwise the branch the workflow runs on.
+ */
+async function resolvePushRef(): Promise<string> {
+  let currentBranch = ''
+  await exec.exec('git', ['branch', '--show-current'], {
+    listeners: {
+      stdout: (data: Buffer) => {
+        currentBranch += data.toString()
+      }
+    }
+  })
+  currentBranch = currentBranch.trim()
+  if (currentBranch) return `refs/heads/${currentBranch}`
+
+  if (process.env.GITHUB_HEAD_REF) {
+    if (isForkPullRequest()) {
+      throw new Error(
+        `Cannot push: '${process.env.GITHUB_HEAD_REF}' is a branch of a fork, not of ${process.env.GITHUB_REPOSITORY}`
+      )
+    }
+    return `refs/heads/${process.env.GITHUB_HEAD_REF}`
+  }
+  if (process.env.GITHUB_REF?.startsWith('refs/heads/')) {
+    return process.env.GITHUB_REF
+  }
+  throw new Error('Unable to determine the branch to push to')
+}
+
+async function commitAndPush(
+  filePath: string,
+  properties: ModifyProperty[],
+  isSignoff: boolean
+): Promise<void> {
+  core.info('Committing file changes')
+  // The path is a file name, never a git glob
+  process.env.GIT_LITERAL_PATHSPECS = '1'
+
+  await exec.exec('git', [
+    'config',
+    '--global',
+    'user.name',
+    process.env.GITHUB_ACTOR ?? 'github-actions[bot]'
+  ])
+  await exec.exec('git', [
+    'config',
+    '--global',
+    'user.email',
+    `${process.env.GITHUB_ACTOR ?? 'github-actions'}@users.noreply.github.com`
+  ])
+
+  let commitMessage: string
+  if (properties.length === 1) {
+    const p = properties[0]
+    const action = p.delete ? 'delete' : p.merge ? 'merge' : 'set'
+    const valuePart =
+      p.value !== undefined ? `=${truncateValue(p.value, 50)}` : ''
+    commitMessage = `chore: update ${filePath} (${action} ${p.key}${valuePart})`
+  } else {
+    commitMessage = `chore: update ${filePath} with ${properties.length} changes`
+  }
+  commitMessage = commitMessage.replace(/[\r\n]+/g, ' ')
+
+  await exec.exec('git', ['add', '--', filePath])
+  const staged = await exec.exec(
+    'git',
+    ['diff', '--cached', '--quiet', '--', filePath],
+    {ignoreReturnCode: true}
+  )
+  if (staged === 0) {
+    core.info('The file is identical to the last commit, skipping commit')
+    return
+  }
+  // Before the commit: failing later would leave an unpushed commit behind
+  const pushRef = await resolvePushRef()
+
+  const commitArgs = ['commit', '-m', commitMessage, '--no-verify']
+  if (isSignoff) {
+    commitArgs.push('--signoff')
+  }
+  // Commit this path only, whatever an earlier step left in the index
+  await exec.exec('git', [...commitArgs, '--', filePath])
+  await exec.exec('git', ['push', '-u', 'origin', `HEAD:${pushRef}`])
+  core.info('File has been successfully committed and pushed')
 }
 
 export const run = async (): Promise<void> => {
@@ -40,9 +173,14 @@ export const run = async (): Promise<void> => {
         throw new Error("'changes' input must be a JSON array")
       }
       for (const change of properties) {
+        if (typeof change !== 'object' || change === null) {
+          throw new Error("Each item of 'changes' must be an object")
+        }
         if (!change.key || typeof change.key !== 'string') {
           throw new Error("Each change must have a 'key' property (string)")
         }
+        change.delete = readFlag(change, 'delete')
+        change.merge = readFlag(change, 'merge')
         if (change.delete && change.merge) {
           throw new Error(
             `Change for key '${change.key}': 'delete' and 'merge' cannot both be true`
@@ -105,11 +243,13 @@ export const run = async (): Promise<void> => {
       ]
     }
 
-    const {results, modified} = await modifyJsonFile(filePath, properties, {
-      dryRun: isDryRun,
-      schema,
-      createIfMissing
-    })
+    const {results, modified} = await withoutWorkflowCommands(async () =>
+      modifyJsonFile(filePath, properties, {
+        dryRun: isDryRun,
+        schema,
+        createIfMissing
+      })
+    )
 
     core.setOutput('modified', String(modified))
 
@@ -130,60 +270,9 @@ export const run = async (): Promise<void> => {
     if (isCommit && !isDryRun && !modified) {
       core.info('No changes detected, skipping commit')
     } else if (isCommit && !isDryRun) {
-      core.info('Committing file changes')
-      await exec.exec('git', [
-        'config',
-        '--global',
-        'user.name',
-        process.env.GITHUB_ACTOR ?? 'github-actions[bot]'
-      ])
-      await exec.exec('git', [
-        'config',
-        '--global',
-        'user.email',
-        `${process.env.GITHUB_ACTOR ?? 'github-actions'}@users.noreply.github.com`
-      ])
-
-      let commitMessage: string
-      if (properties.length === 1) {
-        const p = properties[0]
-        const action = p.delete ? 'delete' : p.merge ? 'merge' : 'set'
-        const valuePart =
-          p.value !== undefined ? `=${truncateValue(p.value, 50)}` : ''
-        commitMessage = `chore: update ${filePath} (${action} ${p.key}${valuePart})`
-      } else {
-        commitMessage = `chore: update ${filePath} with ${properties.length} changes`
-      }
-
-      await exec.exec('git', ['add', '--', filePath])
-
-      const commitArgs = ['commit', '-m', commitMessage, '--no-verify']
-      if (isSignoff) {
-        commitArgs.push('--signoff')
-      }
-      await exec.exec('git', commitArgs)
-
-      let currentBranch = ''
-      await exec.exec('git', ['branch', '--show-current'], {
-        listeners: {
-          stdout: (data: Buffer) => {
-            currentBranch += data.toString()
-          }
-        }
-      })
-      currentBranch = currentBranch.trim()
-
-      let pushRef: string
-      if (currentBranch) {
-        pushRef = `refs/heads/${currentBranch}`
-      } else if (process.env.GITHUB_HEAD_REF) {
-        // Detached HEAD (e.g. a pull_request merge ref): push to the PR branch
-        pushRef = process.env.GITHUB_HEAD_REF
-      } else {
-        throw new Error('Unable to determine the branch to push to')
-      }
-      await exec.exec('git', ['push', '-u', 'origin', `HEAD:${pushRef}`])
-      core.info('File has been successfully committed and pushed')
+      await withoutWorkflowCommands(async () =>
+        commitAndPush(filePath, properties, isSignoff)
+      )
     } else if (!isCommit) {
       core.info('Skipping commit files')
     }

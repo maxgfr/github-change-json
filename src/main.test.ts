@@ -82,6 +82,7 @@ describe('main', () => {
     // The runner sets GITHUB_HEAD_REF on pull_request events; tests must not
     // depend on the CI environment they run in.
     delete process.env.GITHUB_HEAD_REF
+    delete process.env.GITHUB_EVENT_PATH
 
     fs = await import('fs/promises')
 
@@ -103,7 +104,10 @@ describe('main', () => {
       if (name === 'signoff') return false
       return false
     })
-    mockExec.mockResolvedValue(0)
+    // `git diff --quiet` exits with 1 when the file differs from HEAD
+    mockExec.mockImplementation(async (_cmd, args) =>
+      args?.[0] === 'diff' ? 1 : 0
+    )
     ;(fs.readFile as jest.MockedFunction<typeof fs.readFile>).mockResolvedValue(
       JSON.stringify({name: 'old'}, null, 2)
     )
@@ -145,7 +149,7 @@ describe('main', () => {
         ) {
           options.listeners.stdout(Buffer.from('main'))
         }
-        return 0
+        return args?.[0] === 'diff' ? 1 : 0
       })
       process.env.GITHUB_ACTOR = 'test-user'
       process.env.GITHUB_REF = 'refs/heads/main'
@@ -176,7 +180,9 @@ describe('main', () => {
         'commit',
         '-m',
         expect.stringContaining('update test.json (set name=test-value)'),
-        '--no-verify'
+        '--no-verify',
+        '--',
+        'test.json'
       ])
     })
 
@@ -216,7 +222,9 @@ describe('main', () => {
         'commit',
         '-m',
         expect.stringContaining('update test.json'),
-        '--no-verify'
+        '--no-verify',
+        '--',
+        'test.json'
       ])
     })
 
@@ -258,7 +266,7 @@ describe('main', () => {
         ) {
           options.listeners.stdout(Buffer.from(''))
         }
-        return 0
+        return args?.[0] === 'diff' ? 1 : 0
       })
 
       try {
@@ -271,7 +279,7 @@ describe('main', () => {
         'push',
         '-u',
         'origin',
-        'HEAD:feature-branch'
+        'HEAD:refs/heads/feature-branch'
       ])
     })
 
@@ -831,7 +839,9 @@ describe('main', () => {
         'commit',
         '-m',
         'chore: update test.json with 2 changes',
-        '--no-verify'
+        '--no-verify',
+        '--',
+        'test.json'
       ])
     })
 
@@ -866,7 +876,9 @@ describe('main', () => {
         'commit',
         '-m',
         'chore: update test.json (delete devDependencies)',
-        '--no-verify'
+        '--no-verify',
+        '--',
+        'test.json'
       ])
     })
 
