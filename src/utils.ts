@@ -7,9 +7,10 @@ import {
   type FormattingOptions,
   type ParseError
 } from 'jsonc-parser'
-import Ajv, {type ValidateFunction} from 'ajv'
+import Ajv, {type AnySchemaObject, type ValidateFunction} from 'ajv'
 import Ajv2019 from 'ajv/dist/2019'
 import Ajv2020 from 'ajv/dist/2020'
+import draft6MetaSchema from 'ajv/dist/refs/json-schema-draft-06.json'
 import fs from 'fs/promises'
 import path from 'path'
 
@@ -109,7 +110,8 @@ function getNestedValue(obj: unknown, segments: (string | number)[]): unknown {
     if (
       current === undefined ||
       current === null ||
-      typeof current !== 'object'
+      typeof current !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(current, segment)
     ) {
       return undefined
     }
@@ -119,30 +121,76 @@ function getNestedValue(obj: unknown, segments: (string | number)[]): unknown {
   return current
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /**
  * Deep merges source into target. Objects are recursively merged,
  * arrays and primitives from source overwrite target.
  */
 export function deepMerge(target: unknown, source: unknown): unknown {
-  if (
-    typeof target === 'object' &&
-    target !== null &&
-    !Array.isArray(target) &&
-    typeof source === 'object' &&
-    source !== null &&
-    !Array.isArray(source)
-  ) {
-    const result: Record<string, unknown> = {
-      ...(target as Record<string, unknown>)
-    }
-    for (const [key, value] of Object.entries(
-      source as Record<string, unknown>
-    )) {
-      result[key] = deepMerge(result[key], value)
+  if (isPlainObject(target) && isPlainObject(source)) {
+    const result: Record<string, unknown> = {...target}
+    for (const [key, value] of Object.entries(source)) {
+      result[key] = deepMerge(getNestedValue(target, [key]), value)
     }
     return result
   }
   return source
+}
+
+/**
+ * Merges source into the value at jsonPath by editing only the properties
+ * that are set, so the comments and formatting around them are kept.
+ */
+function mergeIntoContent(
+  content: string,
+  jsonPath: (string | number)[],
+  target: unknown,
+  source: unknown,
+  formattingOptions: FormattingOptions
+): string {
+  if (isPlainObject(target) && isPlainObject(source)) {
+    return Object.entries(source).reduce(
+      (merged, [key, value]) =>
+        mergeIntoContent(
+          merged,
+          [...jsonPath, key],
+          getNestedValue(target, [key]),
+          value,
+          formattingOptions
+        ),
+      content
+    )
+  }
+  return applyEdits(
+    content,
+    modify(content, jsonPath, source, {formattingOptions})
+  )
+}
+
+async function fetchSchema(url: string): Promise<AnySchemaObject> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), SCHEMA_FETCH_TIMEOUT_MS)
+  try {
+    const response = await fetch(url, {signal: controller.signal})
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch schema from ${url}: ${response.statusText}`
+      )
+    }
+    return (await response.json()) as AnySchemaObject
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') {
+      throw new Error(
+        `Schema fetch timed out after ${SCHEMA_FETCH_TIMEOUT_MS / 1000}s: ${url}`
+      )
+    }
+    throw e
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 /**
@@ -157,35 +205,8 @@ export async function validateJsonSchema(
   const data = parse(content, undefined, {allowTrailingComma: true})
 
   let schema: object
-  if (
-    schemaSource.startsWith('http://') ||
-    schemaSource.startsWith('https://')
-  ) {
-    const controller = new AbortController()
-    const timeout = setTimeout(
-      () => controller.abort(),
-      SCHEMA_FETCH_TIMEOUT_MS
-    )
-    try {
-      const response = await fetch(schemaSource, {
-        signal: controller.signal
-      })
-      if (!response.ok) {
-        throw new Error(
-          `Failed to fetch schema from ${schemaSource}: ${response.statusText}`
-        )
-      }
-      schema = (await response.json()) as object
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') {
-        throw new Error(
-          `Schema fetch timed out after ${SCHEMA_FETCH_TIMEOUT_MS / 1000}s: ${schemaSource}`
-        )
-      }
-      throw e
-    } finally {
-      clearTimeout(timeout)
-    }
+  if (/^https?:\/\//.test(schemaSource)) {
+    schema = await fetchSchema(schemaSource)
   } else {
     const schemaPath = path.resolve(process.cwd(), schemaSource)
     try {
@@ -205,14 +226,15 @@ export async function validateJsonSchema(
   const draft = typeof declaredDraft === 'string' ? declaredDraft : ''
   // User-provided schemas must validate per the JSON Schema spec, not per
   // Ajv's opinionated strict mode (which rejects e.g. unbound prefixItems).
+  const ajvOptions = {allErrors: true, strict: false, loadSchema: fetchSchema}
   const ajv = draft.includes('2020-12')
-    ? new Ajv2020({allErrors: true, strict: false})
+    ? new Ajv2020(ajvOptions)
     : draft.includes('2019-09')
-      ? new Ajv2019({allErrors: true, strict: false})
-      : new Ajv({allErrors: true, strict: false})
+      ? new Ajv2019(ajvOptions)
+      : new Ajv(ajvOptions).addMetaSchema(draft6MetaSchema)
   let validate: ValidateFunction
   try {
-    validate = ajv.compile(schema)
+    validate = await ajv.compileAsync(schema)
   } catch (e) {
     throw new Error(
       `Invalid JSON Schema: ${e instanceof Error ? e.message : String(e)}`
@@ -231,7 +253,8 @@ export async function validateJsonSchema(
  * Detects the formatting options (indentation, line endings) from file content.
  */
 export function detectFormatting(content: string): FormattingOptions {
-  const match = content.match(/^(\s+)["\w]/m)
+  const match =
+    content.match(/^([ \t]+)"/m) ?? content.match(/^([ \t]+)[\w[{-]/m)
   let tabSize = 2
   let insertSpaces = true
 
@@ -271,16 +294,19 @@ export async function modifyJsonFile(
     fileExists = false
   }
 
-  if (!fileExists && options?.createIfMissing) {
+  let rawContent: string
+  if (fileExists) {
+    core.info(`Reading file: ${filePath}`)
+    rawContent = await fs.readFile(filePath, 'utf8')
+  } else if (options?.createIfMissing) {
+    // Only written at the end: a dry run or a schema failure creates nothing
     core.info(`File not found, creating: ${filePath}`)
-    await fs.mkdir(path.dirname(filePath), {recursive: true})
-    await fs.writeFile(filePath, '{}\n', 'utf8')
-  } else if (!fileExists) {
+    rawContent = '{}\n'
+  } else {
     throw new Error(`File not found: ${filePath}`)
   }
-
-  core.info(`Reading file: ${filePath}`)
-  const content = await fs.readFile(filePath, 'utf8')
+  const bom = rawContent.startsWith('\ufeff') ? '\ufeff' : ''
+  const content = rawContent.slice(bom.length)
 
   const errors: ParseError[] = []
   const parsed = parse(content, errors, {allowTrailingComma: true})
@@ -347,10 +373,13 @@ export async function modifyJsonFile(
       core.info(`Merging into ${prop.key}`)
       const merged = deepMerge(oldValue, mergeValue)
       try {
-        const edits = modify(modifiedContent, jsonPath, merged, {
+        modifiedContent = mergeIntoContent(
+          modifiedContent,
+          jsonPath,
+          oldValue,
+          mergeValue,
           formattingOptions
-        })
-        modifiedContent = applyEdits(modifiedContent, edits)
+        )
       } catch (e) {
         throw new Error(
           `Failed to merge '${prop.key}': ${e instanceof Error ? e.message : String(e)}`
@@ -379,7 +408,7 @@ export async function modifyJsonFile(
     }
   }
 
-  const modified = content !== modifiedContent
+  const modified = !fileExists || content !== modifiedContent
 
   // Schema validation (before writing)
   if (options?.schema) {
@@ -396,7 +425,10 @@ export async function modifyJsonFile(
       core.info(`[Dry run] No changes detected`)
     }
   } else if (modified) {
-    await fs.writeFile(filePath, modifiedContent, 'utf8')
+    if (!fileExists) {
+      await fs.mkdir(path.dirname(filePath), {recursive: true})
+    }
+    await fs.writeFile(filePath, bom + modifiedContent, 'utf8')
     core.info(`Successfully updated ${fileName}`)
   } else {
     core.info(`No changes needed for ${fileName}`)

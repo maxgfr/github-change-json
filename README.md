@@ -1,6 +1,6 @@
 # github-change-json
 
-[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://img.shields.io/badge/tests-165%20passing-brightgreen)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
+[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://img.shields.io/badge/tests-200%20passing-brightgreen)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
 
 A [GitHub Action](https://github.com/features/actions) to modify values in JSON and JSONC files during workflows. Supports nested keys, typed values, deep merge, array indices, schema validation, and more.
 
@@ -245,7 +245,7 @@ Add a `Signed-off-by` trailer to the commit message for [DCO](https://developerc
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `path` | string | **yes** | -- | Path to the JSON file (relative to repo root) |
-| `key` | string | no\* | -- | Key to modify. Supports dot notation for nesting (`a.b.c`) and array indices (`items.0.name`). Escape literal dots with `\\` (`my\\.key`) |
+| `key` | string | no\* | -- | Key to modify. Supports dot notation for nesting (`a.b.c`) and array indices (`items.0.name`). Escape literal dots with a backslash (`my\.key`) |
 | `value` | string | no\* | -- | Value to set (always passed as a string, converted via `type`) |
 | `type` | string | no | `string` | Value type: `string`, `number`, `boolean`, or `json` |
 | `commit` | boolean | no | `false` | Commit and push changes |
@@ -285,21 +285,22 @@ The action detects and preserves the original file's:
 - Runs **before** writing -- the file is never left in an invalid state
 - Works in `dry-run` mode too (validates the would-be result)
 - Supports local file paths and `http://` / `https://` URLs (30s fetch timeout)
-- Uses [Ajv](https://ajv.js.org/) with automatic draft detection: draft-07 by default, draft 2019-09 and 2020-12 when the schema's `$schema` declares them
-- `$ref` to external URLs within the schema is not supported
+- Uses [Ajv](https://ajv.js.org/) with automatic draft detection: draft-07 by default, draft-06, 2019-09 and 2020-12 when the schema's `$schema` declares them (draft-04 is not supported)
+- `$ref` to external URLs within the schema are fetched too (same timeout)
 
 ### Commit Behavior
 
 When `commit: true`:
 - If the change is a no-op (the file already has the requested state), the commit and push are skipped and the action succeeds with `modified: false`
-- Only the target JSON file is staged (`git add -- <path>`) -- unrelated changes in the worktree are never swept into the commit, and a file newly created by `create-if-missing` is committed correctly
+- Only the target JSON file is committed -- unrelated changes in the worktree or already in the index are never swept into the commit, and a file newly created by `create-if-missing` is committed correctly
 - Git user name is set to `GITHUB_ACTOR` (fallback: `github-actions[bot]`)
 - Git user email is set to `<GITHUB_ACTOR>@users.noreply.github.com` (fallback: `github-actions@users.noreply.github.com`)
 - Commit message format:
   - Single key: `chore: update <path> (set <key>=<value>)` / `(delete <key>)` / `(merge <key>=<value>)`
   - Multiple changes: `chore: update <path> with N changes`
   - Long values are truncated to 50 characters in the commit message
-- Pushed to `GITHUB_HEAD_REF` (PR source branch) or `GITHUB_REF` (current ref) as fallback
+- Pushed to the checked-out branch. On a detached HEAD: to `GITHUB_HEAD_REF` (PR source branch), or to the branch of `GITHUB_REF`. The action fails before committing when neither names a branch of this repository (tag events, pull requests from a fork)
+- The push is never forced: if the remote branch moved in the meantime, the action fails
 - Pre-commit hooks are bypassed (`--no-verify`)
 - When `signoff: true`, adds `Signed-off-by: Name <email>` trailer via `--signoff`
 - Skipped in `dry-run` mode
@@ -312,7 +313,7 @@ The action fails with a clear message when:
 - Invalid type conversion (`type: number` with `value: abc`, `NaN`, `Infinity`)
 - Invalid `type` value (anything other than `string`, `number`, `boolean`, `json`)
 - Conflicting flags (`delete` + `merge` both true)
-- Non-string `value` in `changes` array (e.g. `{"value": 42}` instead of `{"value": "42"}`)
+- Non-string `value` in `changes` array (e.g. `{"value": 42}` instead of `{"value": "42"}`), or a `delete`/`merge` flag that is not a boolean
 - Missing required fields (`key` or `value` when needed). Note: an empty `value` is treated as missing in single-key mode -- to set a key to an empty string, use the `changes` input (`{"key": "...", "value": ""}`)
 - Invalid `changes` input (not valid JSON, not an array, missing `key`)
 - Merge with non-JSON or non-object value
@@ -326,7 +327,6 @@ The action fails with a clear message when:
 - String key modifications require an object root (`{}`), not an array root (`[]`)
 - Purely numeric path segments are always array indices -- string keys like `"0"` are not supported
 - Merge requires a JSON object value (not arrays or primitives)
-- Schema `$ref` to external URLs is not resolved
 
 ## Development
 
@@ -336,7 +336,7 @@ pnpm run build        # compile TypeScript
 pnpm run package      # bundle with ncc
 pnpm run lint         # run ESLint
 pnpm run format       # format with Prettier
-pnpm test             # run 165 tests
+pnpm test             # run 200 tests (some run dist/: package first)
 pnpm run all          # build + package + lint + test
 ```
 
