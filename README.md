@@ -1,6 +1,6 @@
 # github-change-json
 
-[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://img.shields.io/badge/tests-206%20passing-brightgreen)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
+[![View Action](https://img.shields.io/badge/view-github%20action-yellow.svg)](https://github.com/marketplace/actions/github-change-json) [![Tests](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml/badge.svg)](https://github.com/maxgfr/github-change-json/actions/workflows/test-build.yml) [![Integration](https://img.shields.io/badge/integration-16%20jobs-blue)](https://github.com/maxgfr/github-change-json/actions/workflows/test-action.yml)
 
 A [GitHub Action](https://github.com/features/actions) to modify values in JSON and JSONC files during workflows. Supports nested keys, typed values, deep merge, array indices, schema validation, and more.
 
@@ -232,19 +232,24 @@ Add a `Signed-off-by` trailer to the commit message for [DCO](https://developerc
     value: '2.0.0'
     path: package.json
 
-- run: |
-    echo "Old: ${{ steps.update.outputs.old-value }}"
-    echo "New: ${{ steps.update.outputs.new-value }}"
+- env:
+    OLD_VALUE: ${{ steps.update.outputs.old-value }}
+    NEW_VALUE: ${{ steps.update.outputs.new-value }}
+  run: |
+    printf 'Old: %s\n' "$OLD_VALUE"
+    printf 'New: %s\n' "$NEW_VALUE"
 
 - if: steps.update.outputs.modified == 'true'
   run: echo "File changed, deploying..."
 ```
 
+Pass the outputs through `env`, as above: `${{ }}` inside `run` would make the value a part of the script.
+
 ## Inputs
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `path` | string | **yes** | -- | Path to the JSON file (relative to repo root) |
+| `path` | string | **yes** | -- | Path to the JSON file (relative to repo root). A path that leaves the workspace through `..` or a symbolic link is refused; an absolute path is taken as is |
 | `key` | string | no\* | -- | Key to modify. Supports dot notation for nesting (`a.b.c`) and array indices (`items.0.name`). Escape literal dots with a backslash (`my\.key`) |
 | `value` | string | no\* | -- | Value to set (always passed as a string, converted via `type`) |
 | `type` | string | no | `string` | Value type: `string`, `number`, `boolean`, or `json` |
@@ -252,7 +257,7 @@ Add a `Signed-off-by` trailer to the commit message for [DCO](https://developerc
 | `signoff` | boolean | no | `false` | Add `Signed-off-by` trailer to the commit message (DCO) |
 | `delete` | boolean | no | `false` | Delete the key instead of setting a value |
 | `merge` | boolean | no | `false` | Deep merge a JSON object into the existing value |
-| `dry-run` | boolean | no | `false` | Preview changes without writing to disk |
+| `dry-run` | boolean | no | `false` | Preview changes without writing to disk. The log names the keys that would change, the outputs have the values; the content of the file is not printed |
 | `create-if-missing` | boolean | no | `false` | Create the file with `{}` if it doesn't exist |
 | `changes` | string | no | -- | JSON array of changes (overrides single-key inputs). Each item: `{"key", "value", "type", "delete", "merge"}` |
 | `schema` | string | no | -- | Path or URL to a JSON Schema to validate the result against |
@@ -286,6 +291,7 @@ The action detects and preserves the original file's:
 - Works in `dry-run` mode too (validates the would-be result)
 - Supports local file paths and `http://` / `https://` URLs (30s fetch timeout)
 - Uses [Ajv](https://ajv.js.org/) with automatic draft detection: draft-07 by default, draft-04, draft-06, 2019-09 and 2020-12 when the schema's `$schema` declares them. Older drafts, and an external `$ref` to a schema of another draft (except draft-06 and draft-07 together), fail with an error
+- The identifiers of the drafts work with `http://` and `https://`
 - `$ref` to external URLs within the schema are fetched too (same timeout)
 
 ### Commit Behavior
@@ -299,7 +305,7 @@ When `commit: true`:
   - Single key: `chore: update <path> (set <key>=<value>)` / `(delete <key>)` / `(merge <key>=<value>)`
   - Multiple changes: `chore: update <path> with N changes`
   - Long values are truncated to 50 characters in the commit message
-- Pushed to the checked-out branch. On a detached HEAD: to `GITHUB_HEAD_REF` (PR source branch), or to the branch of `GITHUB_REF`. The action fails before committing when neither names a branch of this repository (tag events, pull requests from a fork)
+- Pushed to the checked-out branch. On a detached HEAD: to `GITHUB_HEAD_REF` (PR source branch), or to the branch of `GITHUB_REF`. The action fails before committing when neither names a branch of this repository (tag events, pull requests from a fork), or when the event file does not say where the pull request comes from
 - The push is never forced: if the remote branch moved in the meantime, the action fails
 - Pre-commit hooks are bypassed (`--no-verify`)
 - When `signoff: true`, adds `Signed-off-by: Name <email>` trailer via `--signoff`
@@ -311,6 +317,8 @@ The action fails with a clear message when:
 - File not found (and `create-if-missing` is `false`)
 - Invalid JSON/JSONC syntax in the target file
 - Invalid type conversion (`type: number` with `value: abc`, `NaN`, `Infinity`)
+- A number that cannot be stored as it is written (`9007199254740993`, `1e400`), also inside a `json` or `merge` value. Set it as a string
+- A change to an object where the same key appears twice
 - Invalid `type` value (anything other than `string`, `number`, `boolean`, `json`)
 - Conflicting flags (`delete` + `merge` both true)
 - Non-string `value` in `changes` array (e.g. `{"value": 42}` instead of `{"value": "42"}`), or a `delete`/`merge` flag that is not a boolean
@@ -321,6 +329,8 @@ The action fails with a clear message when:
 - Schema file not found, invalid JSON, or invalid schema structure
 - Schema URL fetch failure or timeout (30s)
 - Setting a nested path through a primitive (`name.sub` when `name` is a string)
+
+Deleting a key or an array index that does not exist changes nothing, with `modified: false`.
 
 ### Limitations
 
@@ -336,7 +346,7 @@ pnpm run build        # compile TypeScript
 pnpm run package      # bundle with ncc
 pnpm run lint         # run ESLint
 pnpm run format       # format with Prettier
-pnpm test             # run 200 tests (some run dist/: package first)
+pnpm test             # run the tests (some run dist/: package first)
 pnpm run all          # build + package + lint + test
 ```
 
