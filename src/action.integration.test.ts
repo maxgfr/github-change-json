@@ -534,6 +534,25 @@ describe('action on a real repository', () => {
       )
     })
 
+    it('can be a link, and the file behind it is committed', async () => {
+      seed({'real/config.json': '{"a":1}'})
+      fs.symlinkSync('real/config.json', path.join(work, 'link.json'))
+      git(work, 'add', '-A')
+      git(work, 'commit', '-qm', 'link')
+
+      const {failed} = await runAction({
+        path: 'link.json',
+        key: 'a',
+        value: 'x',
+        commit: 'true'
+      })
+      expect(failed).toBe(false)
+      expect(git(remote, 'show', 'main:real/config.json')).toBe('{"a":"x"}')
+      expect(git(remote, 'log', '-1', '--format=%s', 'main')).toBe(
+        'chore: update link.json (set a=x)'
+      )
+    })
+
     it('can be absolute', async () => {
       const file = path.join(outside(), 'a.json')
 

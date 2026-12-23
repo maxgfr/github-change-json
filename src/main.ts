@@ -127,10 +127,17 @@ async function commitAndPush(
   }
   commitMessage = commitMessage.replace(/[\r\n]+/g, ' ')
 
-  await exec.exec('git', ['add', '--', filePath])
+  // The change is in the file that a link leads to, not in the link
+  const target = fs
+    .lstatSync(filePath, {throwIfNoEntry: false})
+    ?.isSymbolicLink()
+    ? fs.realpathSync(filePath)
+    : filePath
+
+  await exec.exec('git', ['add', '--', target])
   const staged = await exec.exec(
     'git',
-    ['diff', '--cached', '--quiet', '--', filePath],
+    ['diff', '--cached', '--quiet', '--', target],
     {ignoreReturnCode: true}
   )
   if (staged === 0) {
@@ -148,7 +155,7 @@ async function commitAndPush(
     commitArgs.push('--signoff')
   }
   // Commit this path only, whatever an earlier step left in the index
-  await exec.exec('git', [...commitArgs, '--', filePath])
+  await exec.exec('git', [...commitArgs, '--', target])
   await exec.exec('git', ['push', '-u', 'origin', `HEAD:${pushRef}`])
   core.info('File has been successfully committed and pushed')
 }
