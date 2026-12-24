@@ -586,7 +586,7 @@ describe('action on a real repository', () => {
       const {failed, outputs} = await runAction({
         path: 'config.json',
         key: 'a',
-        value: 'x',
+        value: 'new-marker',
         'dry-run': 'true'
       })
 

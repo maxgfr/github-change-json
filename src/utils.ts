@@ -620,8 +620,9 @@ export async function modifyJsonFile(
         throw new Error(`Value is required for key: ${prop.key}`)
       }
       const newValue = parseValue(prop.value, prop.type)
+      const valuePart = options?.dryRun ? '' : ` = ${prop.value}`
       core.info(
-        `Setting ${prop.key} = ${prop.value}${prop.type && prop.type !== 'string' ? ` (${prop.type})` : ''}`
+        `Setting ${prop.key}${valuePart}${prop.type && prop.type !== 'string' ? ` (${prop.type})` : ''}`
       )
       try {
         const edits = modify(modifiedContent, jsonPath, newValue, {

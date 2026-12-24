@@ -41455,7 +41455,8 @@ function modifyJsonFile(fileName, properties, options) {
                     throw new Error(`Value is required for key: ${prop.key}`);
                 }
                 const newValue = parseValue(prop.value, prop.type);
-                core.info(`Setting ${prop.key} = ${prop.value}${prop.type && prop.type !== 'string' ? ` (${prop.type})` : ''}`);
+                const valuePart = (options === null || options === void 0 ? void 0 : options.dryRun) ? '' : ` = ${prop.value}`;
+                core.info(`Setting ${prop.key}${valuePart}${prop.type && prop.type !== 'string' ? ` (${prop.type})` : ''}`);
                 try {
                     const edits = (0, jsonc_parser_1.modify)(modifiedContent, jsonPath, newValue, {
                         formattingOptions
