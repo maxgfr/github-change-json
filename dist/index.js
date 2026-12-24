@@ -40715,7 +40715,7 @@ function resolvePushRef() {
 }
 function commitAndPush(filePath, properties, isSignoff) {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a, _b, _c;
+        var _a, _b;
         core.info('Committing file changes');
         // The path is a file name, never a git glob
         process.env.GIT_LITERAL_PATHSPECS = '1';
@@ -40742,11 +40742,9 @@ function commitAndPush(filePath, properties, isSignoff) {
             commitMessage = `chore: update ${filePath} with ${properties.length} changes`;
         }
         commitMessage = commitMessage.replace(/[\r\n]+/g, ' ');
-        // The change is in the file that a link leads to, not in the link
-        const target = ((_c = fs_1.default
-            .lstatSync(filePath, { throwIfNoEntry: false })) === null || _c === void 0 ? void 0 : _c.isSymbolicLink())
-            ? fs_1.default.realpathSync(filePath)
-            : filePath;
+        // The change is in the file that a link leads to, not in the link. Git
+        // refuses a path that goes through a linked directory too.
+        const target = fs_1.default.existsSync(filePath) ? fs_1.default.realpathSync(filePath) : filePath;
         yield exec.exec('git', ['add', '--', target]);
         const staged = yield exec.exec('git', ['diff', '--cached', '--quiet', '--', target], { ignoreReturnCode: true });
         if (staged === 0) {

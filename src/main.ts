@@ -127,12 +127,9 @@ async function commitAndPush(
   }
   commitMessage = commitMessage.replace(/[\r\n]+/g, ' ')
 
-  // The change is in the file that a link leads to, not in the link
-  const target = fs
-    .lstatSync(filePath, {throwIfNoEntry: false})
-    ?.isSymbolicLink()
-    ? fs.realpathSync(filePath)
-    : filePath
+  // The change is in the file that a link leads to, not in the link. Git
+  // refuses a path that goes through a linked directory too.
+  const target = fs.existsSync(filePath) ? fs.realpathSync(filePath) : filePath
 
   await exec.exec('git', ['add', '--', target])
   const staged = await exec.exec(
