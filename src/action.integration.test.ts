@@ -338,6 +338,21 @@ describe('action on a real repository', () => {
       }
     )
 
+    it('refuses a file that is not UTF-8 and leaves its bytes alone', async () => {
+      const latin1 = Buffer.from('{"name": "caf\u00e9", "a": "1"}\n', 'latin1')
+      fs.writeFileSync(path.join(work, 'config.json'), latin1)
+
+      const {failed} = await runAction({
+        path: 'config.json',
+        key: 'a',
+        value: '2'
+      })
+
+      expect(fs.readFileSync(path.join(work, 'config.json'))).toEqual(latin1)
+      expect(failed).toBe(true)
+      expect(log).toContain('config.json is not encoded in UTF-8')
+    })
+
     it('keeps the comments of the object being merged into', async () => {
       put(
         'tsconfig.json',

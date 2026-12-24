@@ -18,6 +18,7 @@ import Ajv04 from 'ajv-draft-04'
 import draft6MetaSchema from 'ajv/dist/refs/json-schema-draft-06.json'
 import fs from 'fs/promises'
 import path from 'path'
+import {isUtf8} from 'buffer'
 import {isDeepStrictEqual} from 'util'
 
 export interface ModifyProperty {
@@ -539,6 +540,12 @@ export async function modifyJsonFile(
   if (fileExists) {
     core.info(`Reading file: ${filePath}`)
     rawContent = await fs.readFile(filePath, 'utf8')
+    // Bytes that are not UTF-8 would be written back as replacement characters
+    if (rawContent.includes('\ufffd') && !isUtf8(await fs.readFile(filePath))) {
+      throw new Error(
+        `${filePath} is not encoded in UTF-8: changing it would corrupt it, convert it first`
+      )
+    }
   } else if (options?.createIfMissing) {
     // Only written at the end: a dry run or a schema failure creates nothing
     core.info(`File not found, creating: ${filePath}`)

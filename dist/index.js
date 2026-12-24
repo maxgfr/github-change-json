@@ -40955,6 +40955,7 @@ const ajv_draft_04_1 = __importDefault(__nccwpck_require__(1584));
 const json_schema_draft_06_json_1 = __importDefault(__nccwpck_require__(1167));
 const promises_1 = __importDefault(__nccwpck_require__(1943));
 const path_1 = __importDefault(__nccwpck_require__(6928));
+const buffer_1 = __nccwpck_require__(181);
 const util_1 = __nccwpck_require__(9023);
 const VALID_TYPES = ['string', 'number', 'boolean', 'json'];
 const SCHEMA_FETCH_TIMEOUT_MS = 30000;
@@ -41391,6 +41392,10 @@ function modifyJsonFile(fileName, properties, options) {
         if (fileExists) {
             core.info(`Reading file: ${filePath}`);
             rawContent = yield promises_1.default.readFile(filePath, 'utf8');
+            // Bytes that are not UTF-8 would be written back as replacement characters
+            if (rawContent.includes('\ufffd') && !(0, buffer_1.isUtf8)(yield promises_1.default.readFile(filePath))) {
+                throw new Error(`${filePath} is not encoded in UTF-8: changing it would corrupt it, convert it first`);
+            }
         }
         else if (options === null || options === void 0 ? void 0 : options.createIfMissing) {
             // Only written at the end: a dry run or a schema failure creates nothing
@@ -41513,6 +41518,14 @@ function modifyJsonFile(fileName, properties, options) {
 
 "use strict";
 module.exports = require("assert");
+
+/***/ },
+
+/***/ 181
+(module) {
+
+"use strict";
+module.exports = require("buffer");
 
 /***/ },
 
