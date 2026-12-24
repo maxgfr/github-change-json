@@ -252,12 +252,9 @@ function removeFromContent(
     : children.findIndex(property => property.children?.[0].value === last)
   const node = children[index]
 
-  if (isArrayItem && !node) return content
-  if (
-    !container ||
-    !node ||
-    (!isArrayItem && (container.type !== 'object' || children.length > 1))
-  ) {
+  // Nothing there, whether the key or one of its parents is missing
+  if (!container || !node) return content
+  if (!isArrayItem && (container.type !== 'object' || children.length > 1)) {
     return applyEdits(
       content,
       modify(content, jsonPath, undefined, {formattingOptions})
@@ -309,6 +306,7 @@ function changeValue(
   if (typeof segment === 'number') {
     return value === undefined ? current : [changeValue(undefined, rest, value)]
   }
+  if (value === undefined && !isPlainObject(current)) return current
   const result: Record<string, unknown> = isPlainObject(current)
     ? {...current}
     : {}

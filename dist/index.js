@@ -41123,11 +41123,10 @@ function removeFromContent(content, jsonPath, formattingOptions) {
         ? last
         : children.findIndex(property => { var _a; return ((_a = property.children) === null || _a === void 0 ? void 0 : _a[0].value) === last; });
     const node = children[index];
-    if (isArrayItem && !node)
+    // Nothing there, whether the key or one of its parents is missing
+    if (!container || !node)
         return content;
-    if (!container ||
-        !node ||
-        (!isArrayItem && (container.type !== 'object' || children.length > 1))) {
+    if (!isArrayItem && (container.type !== 'object' || children.length > 1)) {
         return (0, jsonc_parser_1.applyEdits)(content, (0, jsonc_parser_1.modify)(content, jsonPath, undefined, { formattingOptions }));
     }
     let begin = node.offset;
@@ -41173,6 +41172,8 @@ function changeValue(current, segments, value) {
     if (typeof segment === 'number') {
         return value === undefined ? current : [changeValue(undefined, rest, value)];
     }
+    if (value === undefined && !isPlainObject(current))
+        return current;
     const result = isPlainObject(current)
         ? Object.assign({}, current) : {};
     const changed = changeValue(getNestedValue(result, [segment]), rest, value);

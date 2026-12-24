@@ -1157,6 +1157,18 @@ describe('modifyJsonFile', () => {
       expect(json.name).toBe('test')
     })
 
+    it.each(['missing.child', 'missing.child.0', 'nested.missing.child'])(
+      'should change nothing when a parent does not exist: %s',
+      async key => {
+        const before = await fs.readFile(testFilePath, 'utf8')
+        const {modified} = await modifyJsonFile('test.json', [
+          {key, delete: true}
+        ])
+        expect(modified).toBe(false)
+        expect(await fs.readFile(testFilePath, 'utf8')).toBe(before)
+      }
+    )
+
     it('should mix delete and set operations', async () => {
       await modifyJsonFile('test.json', [
         {key: 'version', delete: true},
